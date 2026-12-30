@@ -232,7 +232,7 @@ await test('回收站首次加载：居中动画（无计数）', () => {
 })
 
 // ---- 注册壳：settings.section + 官方导航图标槽（宿主按相同 id 匹配才渲染） ----
-await test('apply 注册两个槽位：图标 id 与 settings.section 一致；不再依赖 MutationObserver', async () => {
+await test('apply 注册设置页、导航图标与会话菜单槽位：图标 id 与 section 一致；不再依赖 MutationObserver', async () => {
   const injected = []
   const registered = []
   // apply 会往 document.head 挂一份 <style>（随 effect 清理）；Node 下给个最小桩
@@ -261,12 +261,19 @@ await test('apply 注册两个槽位：图标 id 与 settings.section 一致；�
   } finally {
     delete global.document
   }
-  assert.deepEqual(injected, ['settings.section', 'settings.section.icon'], '主入口先注册，图标在后')
+  assert.deepEqual(
+    injected,
+    ['settings.section', 'settings.section.icon', 'sidebar.workspaces.session.menu.item'],
+    '主入口先注册，图标与会话菜单在后',
+  )
   const section = registered.find((r) => r.name === 'settings.section')
   const icon = registered.find((r) => r.name === 'settings.section.icon')
-  assert.ok(section && icon, '两类贡献都应注册')
+  const menu = registered.find((r) => r.name === 'sidebar.workspaces.session.menu.item')
+  assert.ok(section && icon && menu, '三类贡献都应注册')
   assert.equal(icon.id, section.id, '图标 id 必须与 section id 一致，否则宿主不渲染')
   assert.equal(section.label(), '归档会话', 'section 的 label 不受影响')
+  assert.equal(menu.id, 'session-delete.delete')
+  assert.equal(menu.component, mod.SessionMenuDeleteAction)
   const html = renderToString(h(icon.component, { size: 16 }))
   assert.ok(html.startsWith('<svg'), `图标应是 svg，实际: ${html.slice(0, 80)}`)
   assert.ok(html.includes('viewBox="0 0 16 16"') && html.includes('width="16"') && html.includes('height="16"'), '16 的 viewBox，按宿主给的 size 渲染')
@@ -309,7 +316,10 @@ await test('图标注册失败不影响主入口：section 仍注册，降级为
     console.warn = originalWarn
     delete global.document
   }
-  assert.deepEqual(registered, ['settings.section', mod.ArchiveSettingsSection], 'section 必须照常注册')
+  assert.deepEqual(registered, [
+    'settings.section', mod.ArchiveSettingsSection,
+    'sidebar.workspaces.session.menu.item', mod.SessionMenuDeleteAction,
+  ], 'section 与会话菜单必须照常注册')
   assert.equal(warnings.length, 1, '应恰好告警一次')
   assert.ok(warnings[0].includes('导航图标注册失败') && warnings[0].includes('slot entry crashed'), warnings[0])
 })

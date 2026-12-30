@@ -9,6 +9,7 @@
  *   GET  /api/session-delete/list           全量会话清单（清理面板数据源）
  *   GET  /api/session-delete/preview?id=    单会话删除预览
  *   POST /api/session-delete/delete         { id, cascade? } 归档 + 移入回收站（默认连带全部子代理子会话）
+ *   POST /api/session-delete/delete-permanent { id, cascade? } 归档 + 直接删除磁盘记录（不入回收站）
  *   GET  /api/session-delete/trash          回收站清单
  *   POST /api/session-delete/restore        { entry } 原位还原 + 自动解除归档（连带随删的子会话）
  *   POST /api/session-delete/unarchive      { id } 在线解除归档（旧版回退 501）
@@ -680,18 +681,24 @@ export function apply(ctx) {
   // -------------------------------------------------------------------------
 
   /**
-   * 单会话入回收站流水线（根会话与级联子会话共用；步骤与不变式见文件头）。
+   * 单会话删除流水线（根会话与级联子会话共用；步骤与不变式见文件头）。
+   * 默认归档后 rename 进回收站；permanent=true 时归档后直接 rm 会话目录，
+   * 不创建 meta.json、不生成任何回收站条目。
    * cascadeOf：本次删除由哪个根会话触发（根自身为 null）——写入回收站
    * meta.json 与审计行，restore 据此把同批入站的子会话一并带回去。
    * title 由调用方预算好传入（级联时一次 titlesFor 批量覆盖全部后代，
    * 避免逐个单调用的平方级陷阱，见 resolveTitles 注释）。
    */
-  async function trashOne(id, header, { cascadeOf = null, title = null } = {}) {
+  async function trashOne(id, header, { cascadeOf = null, title = null, permanent = false } = {}) {
+    const auditAction = permanent ? 'delete-permanent' : 'delete'
     // 条目名在动手之前算好并校验：id 经转义后若仍越界（极端长 id 转义膨胀），
     // 直接拒绝删除——绝不制造「已归档但没删成」的中间态或不可还原的回收站条目。
-    const entry = `${entryStamp()}-${encodeEntrySegment(id)}`
-    if (!ENTRY_RE.test(entry)) {
-      throw httpError(400, 'INVALID_ID', '会话 id 转义后条目名过长，无法安全移入回收站')
+    let entry = null
+    if (!permanent) {
+      entry = `${entryStamp()}-${encodeEntrySegment(id)}`
+      if (!ENTRY_RE.test(entry)) {
+        throw httpError(400, 'INVALID_ID', '会话 id 转义后条目名过长，无法安全移入回收站')
+      }
     }
 
     // 归档必须在文件移动之前：官方 sessionKnown 检查 live 或仍在持久化清单。
@@ -710,11 +717,28 @@ export function apply(ctx) {
     if ((await stat(dir).catch(() => undefined)) === undefined) {
       // 目录已不存在（例如此前删了一半）：归档已完成，直接视为成功。
       const keptHidden = archivedSet().has(id)
-      await audit('delete', { id, note: 'dir-missing', keptHidden, ...(cascadeOf ? { cascadeOf } : {}) })
+      await audit(auditAction, { id, note: 'dir-missing', keptHidden, ...(cascadeOf ? { cascadeOf } : {}) })
       // 通知所有客户端从会话列表 store 里移除该行（typert emit 广播；
       // mock/旧版 ctx 无 emit 时静默跳过）。
       ctx.emit?.('api-session/removed', id)
-      return { id, ok: true, note: 'dir-missing', keptHidden }
+      recordCache.delete(id)
+      return permanent
+        ? { id, ok: true, permanent: true, note: 'dir-missing', keptHidden }
+        : { id, ok: true, note: 'dir-missing', keptHidden }
+    }
+    if (permanent) {
+      try {
+        await rm(dir, { recursive: true, force: true })
+      } catch (error) {
+        throw httpError(500, 'DELETE_FAILED', `彻底删除失败：${error?.message ?? error}`)
+      }
+      // 与入回收站路径相同：归档 id 先保留，避免运行期间摘除 ghost 广播让
+      // 已连接客户端的残留行复活；下次启动由 reconcileArchivedGhosts 清理。
+      const keptHidden = archivedSet().has(id)
+      await audit(auditAction, { id, keptHidden, ...(cascadeOf ? { cascadeOf } : {}) })
+      ctx.emit?.('api-session/removed', id)
+      recordCache.delete(id)
+      return { id, ok: true, permanent: true, keptHidden }
     }
     const sizeBytes = await dirSize(dir)
 
@@ -754,7 +778,7 @@ export function apply(ctx) {
     // 或宿主内存里的活会话（live）重新显示回侧栏。ghost 待宿主重启时由
     // reconcileArchivedGhosts 统一清理。
     const keptHidden = archivedSet().has(id)
-    await audit('delete', { id, entry, keptHidden, ...(cascadeOf ? { cascadeOf } : {}) })
+    await audit(auditAction, { id, entry, keptHidden, ...(cascadeOf ? { cascadeOf } : {}) })
     // 关键修复：显式广播 api-session/removed，让 typert 协议把「会话已删除」
     // 推给所有客户端，客户端据此把残留行从 list store 里剪掉——没有这一步，
     // 冷会话被删后宿主不发任何帧，行会一直留在侧栏（点开即 session/not-found）。
@@ -766,7 +790,8 @@ export function apply(ctx) {
 
   /**
    * 删除会话（issue #5 起默认级联）：除根会话本身外，以 parentSession 链
-   * BFS 收集全部后代子代理会话，逐个走同一条 trashOne 流水线移入回收站。
+   * BFS 收集全部后代子代理会话，逐个走同一条 trashOne 流水线。
+   * 默认移入回收站；opts.permanent=true 时直接删除磁盘目录，不产生回收站条目。
    * 运行中的后代跳过（不阻塞整批）并在 cascade.skippedRunning 上报；单个
    * 后代失败不回滚已完成的删除，记入 cascade.failed。根会话自身运行中仍是
    * 硬拒绝（409），与单删语义一致。cascade: false 时退回旧行为（只删根）。
@@ -774,6 +799,7 @@ export function apply(ctx) {
   async function deleteSession(id, opts = {}) {
     if (typeof id !== 'string' || !ID_RE.test(id)) throw httpError(400, 'INVALID_ID', '会话 id 非法')
     const cascade = opts.cascade !== false
+    const permanent = opts.permanent === true
     const { byId } = await inventory()
     const header = byId.get(id)
     if (header === undefined) throw httpError(404, 'NOT_FOUND', `会话 ${id} 不存在于磁盘记录（可能已删除）`)
@@ -803,20 +829,24 @@ export function apply(ctx) {
       return typeof cached === 'string' ? cached : titleById.get(x) ?? null
     }
 
-    const result = await trashOne(id, header, { title: titleOf(id) })
+    const result = await trashOne(id, header, { title: titleOf(id), permanent })
     const deleted = []
     const failed = []
     for (const h of doomed) {
       try {
-        const r = await trashOne(h.id, h, { cascadeOf: id, title: titleOf(h.id) })
+        const r = await trashOne(h.id, h, { cascadeOf: id, title: titleOf(h.id), permanent })
         deleted.push({ id: h.id, entry: r.entry ?? null })
       } catch (error) {
         failed.push({ id: h.id, message: String(error?.message ?? error) })
       }
     }
     if (deleted.length > 0 || skippedRunning.length > 0) {
-      // 级联汇总行（每个子会话仍有各自的 delete 审计行，带 cascadeOf 可查）
-      await audit('delete-cascade', { root: id, deleted: deleted.map((d) => d.id), skippedRunning })
+      // 级联汇总行（每个子会话仍有各自的删除审计行，带 cascadeOf 可查）
+      await audit(permanent ? 'delete-permanent-cascade' : 'delete-cascade', {
+        root: id,
+        deleted: deleted.map((d) => d.id),
+        skippedRunning,
+      })
     }
     return { ...result, cascade: { deleted, skippedRunning, failed } }
   }
@@ -1244,6 +1274,19 @@ export function apply(ctx) {
         if (req.method !== 'POST') return sendJson(res, 405, { error: { code: 'METHOD', message: 'POST only' } })
         const body = await readBody(req)
         const result = await deleteSession(body.id, { cascade: body.cascade })
+        sendJson(res, 200, { ok: true, ...result })
+      }),
+    }),
+  )
+
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'exact',
+      path: `${PREFIX}/delete-permanent`,
+      handler: guard(async (req, res) => {
+        if (req.method !== 'POST') return sendJson(res, 405, { error: { code: 'METHOD', message: 'POST only' } })
+        const body = await readBody(req)
+        const result = await deleteSession(body.id, { cascade: body.cascade, permanent: true })
         sendJson(res, 200, { ok: true, ...result })
       }),
     }),

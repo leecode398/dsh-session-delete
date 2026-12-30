@@ -10,6 +10,8 @@
  *     · 回收站 —— 按名称识别被删会话，多选批量还原 / 彻底删除 / 一键清空
  *   settings.section.icon  上面这一行的导航图标（id 相同即匹配；旧版 DSH 未声明
  *     该槽时不渲染，回退宿主默认图标）
+ *   sidebar.workspaces.session.menu.item  会话行「…」/右键弹窗新增原位两步删除：
+ *     首次点击显示“确认删除”，再次点击直接永久删除磁盘记录（不进入回收站）。
  *
  * 数据全部来自本机 Host API（/api/session-delete/*）；删除当前打开的会话后
  * 经 workspaces.startSession() 切到同工作区空白会话，UI 不悬空。
@@ -85,6 +87,55 @@ window.__ModuleLoader__.load({
         flex-direction: column;
         overflow: hidden;
       }
+      /* 会话行菜单：对齐宿主原生 menuitem 的尺寸、圆角、图标列与危险色。 */
+      .sd-menu-delete-wrap { display: flex; flex-direction: column; width: 100%; }
+      .sd-menu-delete-sep { height: 0.5px; margin: 3px 8px; background: var(--dsw-alias-border-l2); }
+      .sd-menu-delete {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        min-height: var(--dsh-menu-row-height, 34px);
+        padding: 6px 8px;
+        border: none;
+        border-radius: var(--dsw-radius-md, 6px);
+        background: transparent;
+        color: var(--dsw-alias-state-error-primary);
+        font: inherit;
+        font-size: 13px;
+        line-height: 20px;
+        text-align: left;
+        cursor: pointer;
+      }
+      .sd-menu-delete-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: none;
+        width: 14px;
+        height: 14px;
+        color: var(--dsw-alias-state-error-primary);
+      }
+      .sd-menu-delete-icon svg { width: 14px; height: 14px; }
+      .sd-menu-delete-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .sd-menu-delete.is-armed {
+        background: var(--dsw-alias-state-error-primary);
+        color: #fff;
+        font-weight: 600;
+      }
+      .sd-menu-delete.is-armed .sd-menu-delete-icon { color: #fff; }
+      .sd-menu-delete.is-busy { opacity: .65; cursor: progress; }
+      @media (hover: hover) {
+        .sd-menu-delete:hover:not(:disabled) {
+          background: var(--dsw-alias-interactive-bg-hover-danger, color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent));
+        }
+        .sd-menu-delete.is-armed:hover:not(:disabled) { background: var(--dsw-alias-state-error-primary); filter: brightness(.94); }
+      }
+      .sd-menu-delete:focus-visible:not(:disabled) {
+        background: var(--dsw-alias-interactive-bg-hover-danger, color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent));
+        outline: none;
+      }
+      .sd-menu-delete.is-armed:focus-visible:not(:disabled) { background: var(--dsw-alias-state-error-primary); }
       @media (prefers-reduced-motion: reduce) {
         .sd-fade, .sd-spin { animation: none !important }
         .sd-btn, .sd-row { transition: none !important }
@@ -108,21 +159,93 @@ window.__ModuleLoader__.load({
     let workspacesService = null
     // 插件 client ctx（apply 时记录）：用于删除/还原后刷新宿主会话列表 store。
     let clientCtx = null
+    const MENU_ORDER = 700
+
+    function getService(name) {
+      try {
+        return clientCtx?.get?.(name) ?? clientCtx?.[name]
+      } catch {
+        return undefined
+      }
+    }
+
+    function sessionsService() {
+      try {
+        return clientCtx?.sessions ?? clientCtx?.get?.('sessions')
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * 当前会话：新版 SessionListState 没有 current 字段，当前行由 retainedBy.mainView 标识；
+     * 同时兼容旧版 store 的 current 字段（设置页测试注入也走旧形状）。
+     */
+    function currentIdFromSessionList(state) {
+      if (state === null || typeof state !== 'object') return undefined
+      if (typeof state.current === 'string') return state.current
+      const byId = state.byId
+      if (byId === null || typeof byId !== 'object') return undefined
+      for (const row of Object.values(byId)) {
+        if ((row?.retainedBy?.mainView ?? 0) > 0) {
+          if (typeof row.id === 'string') return row.id
+          if (typeof row.sessionId === 'string') return row.sessionId
+        }
+      }
+      return undefined
+    }
+
+    function currentSessionId() {
+      try {
+        const fromStore = currentIdFromSessionList(sessionsService()?.list?.getSnapshot?.())
+        if (fromStore !== undefined) return fromStore
+      } catch {}
+      try {
+        const uiSession = getService('uiSession')
+        const key = uiSession?.adapter?.current?.getSnapshot?.()?.key
+        if (typeof key === 'string') return key
+      } catch {}
+      return undefined
+    }
+
+    function isArchivedSession(sessionId) {
+      try {
+        const archived = clientCtx?.workspaces?.list?.getSnapshot?.()?.archivedSessionIds
+        return Array.isArray(archived) && archived.includes(sessionId)
+      } catch {
+        return false
+      }
+    }
+
+    /** 删除当前会话后切到同工作区空白会话；新版入口在 uiWorkspace，保留旧版 ctx.workspaces 回退。 */
+    function startBlankAfterDelete() {
+      for (const service of [getService('uiWorkspace'), workspacesService]) {
+        try {
+          if (typeof service?.startSession === 'function') {
+            service.startSession()
+            return
+          }
+        } catch {}
+      }
+    }
 
     /**
      * 让操作方客户端的 list store 重拉 session.list 基线。
      * 删除冷会话后宿主不发任何帧，本客户端 store 里的残留行只能靠基线重拉
      * 剪掉（mergeOrderedBaseline 会移除基线中不存在的 id）——不刷新的话行虽
-     * 被归档隐藏，却仍留在内存里。refresh 不在 ISessions 类型化接口上（具体
-     * 类 SessionRuntime 的方法），故惰性解析 + 能力探测，失败静默。
+     * 被归档隐藏，却仍留在内存里。旧版没有 refresh 或请求失败时静默跳过；
+     * 返回 Promise 便于菜单动作在刷新完成后再给出最终提示。
      */
     function refreshClientSessionList() {
       try {
-        const s = clientCtx?.sessions ?? clientCtx?.get?.('sessions')
-        s?.refresh?.()?.catch?.(() => {})
-      } catch {
-        /* 能力缺失时跳过：归档隐藏本身已保证已删会话不复活 */
-      }
+        const s = sessionsService()
+        const pending = s?.refresh?.()
+        if (pending !== undefined && typeof pending.then === 'function') {
+          return pending.then(() => undefined, () => undefined)
+        }
+      } catch {}
+      /* 能力缺失时跳过：归档隐藏本身已保证已删会话不复活 */
+      return Promise.resolve()
     }
 
     // ---------- 本机 API ----------
@@ -147,7 +270,9 @@ window.__ModuleLoader__.load({
      *   不再对已消失的会话发无谓请求（否则整批被 404 计成失败）；
      * - cascaded / skippedRunning 汇总进返回值，供通知展示。
      */
-    async function deleteMany(ids, currentId, onProgress) {
+    async function deleteMany(ids, currentId, onProgress, options = {}) {
+      const permanent = options.permanent === true
+      const endpoint = permanent ? `${PREFIX}/delete-permanent` : `${PREFIX}/delete`
       let ok = 0
       let failed = 0
       let cascaded = 0
@@ -156,6 +281,7 @@ window.__ModuleLoader__.load({
       const skippedRunning = []
       const handled = new Set()
       let deletedCurrent = false
+      let cascadeFailed = 0
       const countId = (id) => {
         okIds.push(id)
         if (id === currentId) deletedCurrent = true
@@ -169,10 +295,11 @@ window.__ModuleLoader__.load({
           continue
         }
         try {
-          const r = await post(`${PREFIX}/delete`, { id })
+          const r = await post(endpoint, { id })
           ok += 1
           countId(id)
           const casc = r?.cascade ?? {}
+          cascadeFailed += Array.isArray(casc.failed) ? casc.failed.length : 0
           for (const c of casc.deleted ?? []) {
             handled.add(c.id)
             countId(c.id)
@@ -185,12 +312,8 @@ window.__ModuleLoader__.load({
         }
         if (onProgress) onProgress(i + 1, ids.length)
       }
-      if (deletedCurrent && workspacesService) {
-        try {
-          workspacesService.startSession()
-        } catch {}
-      }
-      return { ok, failed, message, okIds, cascaded, skippedRunning }
+      if (deletedCurrent) startBlankAfterDelete()
+      return { ok, failed, message, okIds, cascaded, skippedRunning, cascadeFailed }
     }
 
     // ---------- 格式化 ----------
@@ -219,6 +342,116 @@ window.__ModuleLoader__.load({
     }
     function shortId(id) {
       return String(id ?? '').replace(/^session-/, '').slice(0, 8)
+    }
+
+    // ---------- 会话行「…」/右键弹窗：两步确认后永久删除（不进入回收站） ----------
+    function notifyMenus(menus, text, success) {
+      if (typeof menus?.notify === 'function') {
+        menus.notify(text, success)
+        return
+      }
+      try {
+        console.warn(`[dsh-session-delete] ${text}`)
+      } catch {}
+    }
+
+    async function permanentlyDeleteSessionFromMenu(sessionId, displayTitle) {
+      const id = sessionId
+      const title = String(displayTitle ?? '').trim() || shortId(id)
+      let result
+      try {
+        result = await deleteMany(
+          typeof id === 'string' && id !== '' ? [id] : [],
+          currentSessionId(),
+          undefined,
+          { permanent: true },
+        )
+      } catch (error) {
+        result = {
+          ok: 0, failed: 1, message: String(error?.message ?? error), okIds: [],
+          cascaded: 0, skippedRunning: [], cascadeFailed: 0,
+        }
+      }
+      const menus = getService('contextMenus')
+      if (result.ok === 0) {
+        notifyMenus(menus, `删除失败：${result.message ?? '请稍后重试'}`, false)
+        return false
+      }
+      await refreshClientSessionList()
+      const parts = [`已彻底删除「${title}」`, '未进入回收站']
+      if (result.cascaded > 0) parts.push(`连带删除 ${result.cascaded} 个子代理会话`)
+      if (result.cascadeFailed > 0) parts.push(`${result.cascadeFailed} 个子代理会话删除失败`)
+      if ((result.skippedRunning ?? []).length > 0) parts.push(`${result.skippedRunning.length} 个运行中的子代理已跳过`)
+      notifyMenus(menus, parts.join(' · '), true)
+      return true
+    }
+
+    const inertMenuOpenState = () => [true, () => {}]
+
+    /**
+     * 注册到原生菜单的旧版插槽：选中项由本组件自己做两步确认，因此第一次点击
+     * 不关闭菜单，只把同一按钮原地切成“确认删除”；第二次点击才调用永久删除接口。
+     */
+    function SessionMenuDeleteAction(props) {
+      const sessionId = props?.sessionId
+      const displayTitle = props?.displayTitle
+      const useMenuOpen = typeof props?.useMenuOpenState === 'function' ? props.useMenuOpenState : inertMenuOpenState
+      const [, setMenuOpen] = useMenuOpen()
+      const [armed, setArmed] = useState(false)
+      const [busy, setBusy] = useState(false)
+
+      useEffect(() => {
+        setArmed(false)
+        setBusy(false)
+      }, [sessionId])
+
+      // 第一次点击后 4 秒未确认自动复原，避免弹窗停留过久被误触。
+      useEffect(() => {
+        if (!armed || busy) return
+        const timer = setTimeout(() => setArmed(false), 4000)
+        return () => clearTimeout(timer)
+      }, [armed, busy])
+
+      const archived = isArchivedSession(sessionId)
+      const label = busy ? '正在删除…' : armed ? '确认删除' : archived ? '删除归档会话' : '删除会话'
+
+      async function handleClick(event) {
+        if (event !== undefined && event !== null) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
+        if (busy) return
+        if (!armed) {
+          setArmed(true)
+          return
+        }
+        setArmed(false)
+        setBusy(true)
+        try {
+          await permanentlyDeleteSessionFromMenu(sessionId, displayTitle)
+        } finally {
+          setBusy(false)
+          if (typeof setMenuOpen === 'function') setMenuOpen(false)
+        }
+      }
+
+      return h('div', { className: 'sd-menu-delete-wrap' }, [
+        h('div', { key: 'sep', className: 'sd-menu-delete-sep', role: 'separator' }),
+        h('button', {
+          key: 'btn',
+          type: 'button',
+          role: 'menuitem',
+          className: `sd-menu-delete${armed ? ' is-armed' : ''}${busy ? ' is-busy' : ''}`,
+          disabled: busy,
+          'aria-busy': busy ? 'true' : undefined,
+          'aria-label': label,
+          title: '永久删除，不进入回收站',
+          onClick: handleClick,
+        }, [
+          h('span', { key: 'icon', className: 'sd-menu-delete-icon', 'aria-hidden': true }, h(TrashIcon, { size: 14 })),
+          h('span', { key: 'label', className: 'sd-menu-delete-label' }, label),
+        ]),
+      ])
     }
 
     // ---------- 样式片段 ----------
@@ -1326,8 +1559,26 @@ window.__ModuleLoader__.load({
      */
     function ArchiveSettingsSection(props) {
       const useSessionsHook = props?.useSessions ?? ((selector) => selector(undefined))
-      const currentId = useSessionsHook((s) => s?.current)
+      const currentId = useSessionsHook((s) => currentIdFromSessionList(s))
       return h(SectionErrorBoundary, null, h(SettingsPage, { close: props?.close, currentId }))
+    }
+
+    /** 三点/右键弹窗用宿主公开的旧版自定义菜单插槽；首次点击保持展开以便原地二次确认。 */
+    function registerSessionMenu(ctx) {
+      if (typeof ctx.slots?.inject !== 'function' || typeof ctx.slots?.register !== 'function') return
+      ctx.effect(() =>
+        ctx.slots.inject('sidebar.workspaces.session.menu.item', () => {
+          try {
+            return ctx.slots.register(
+              { name: 'sidebar.workspaces.session.menu.item', id: 'session-delete.delete', order: MENU_ORDER },
+              SessionMenuDeleteAction,
+            )
+          } catch (error) {
+            console.warn('[dsh-session-delete] 会话菜单注册失败', error)
+            return () => {}
+          }
+        }),
+      )
     }
 
     // ---------- 注册 ----------
@@ -1362,6 +1613,7 @@ window.__ModuleLoader__.load({
           }
         }),
       )
+      registerSessionMenu(ctx)
     }
 
     exports.apply = apply
@@ -1369,6 +1621,7 @@ window.__ModuleLoader__.load({
     exports.SettingsPage = SettingsPage
     exports.ArchiveSettingsSection = ArchiveSettingsSection
     exports.TrashIcon = TrashIcon
+    exports.SessionMenuDeleteAction = SessionMenuDeleteAction
     return module.exports
   },
 })

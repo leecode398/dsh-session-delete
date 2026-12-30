@@ -1,7 +1,7 @@
 {
   "name": "@xohmai/dsh-session-delete",
-  "version": "0.6.3",
-  "description": "Real session deletion for DeepSeek Harness: a settings-page manager with trash & restore, cascade delete of subagent sessions, archived cleanup, and batch delete",
+  "version": "0.6.4-local.2",
+  "description": "Real session deletion for DeepSeek Harness: two-step confirmed permanent deletion from a session's three-dot/right-click menu (no recycle bin), plus a settings-page manager with trash & restore, cascade delete of subagent sessions, archived cleanup, and batch delete",
   "type": "module",
   "license": "Apache-2.0",
   "keywords": [
@@ -32,7 +32,7 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "test": "node test/smoke.mjs && node test/render.mjs"
+    "test": "node test/smoke.mjs && node test/render.mjs && node test/menu.mjs"
   },
   "dsh": {
     "bundle": {
@@ -48,6 +48,7 @@
   },
   "devDependencies": {
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "react-test-renderer": "^18.3.1"
   }
 }

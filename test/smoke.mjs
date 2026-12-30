@@ -1129,6 +1129,99 @@ const P = '/api/session-delete'
       assert.ok(warnings.some((w) => w.includes('418')), '未知返回值应进宿主日志')
     })
 
+    await test('POST /delete-permanent：直接删除根与非运行子会话的磁盘目录，不新增回收站条目', async () => {
+      const root = await createSession('session-perm0001-0000-4000-8000-000000000101', cwdA, 256)
+      const child = await createSession('session-perm0002-0000-4000-8000-000000000102', cwdA, 128, {
+        parentSession: root.id, origin: 'subagent',
+      })
+      const busy = await createSession('session-perm0003-0000-4000-8000-000000000103', cwdA, 128, {
+        parentSession: root.id, origin: 'subagent',
+      })
+      running.set(busy.id, true)
+      const trashDir = join(home, 'trash', 'sessions')
+      const trashDirs = async () =>
+        (await readdir(trashDir, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
+      const beforeTrash = await trashDirs()
+      const beforeAudit = (await readFile(join(trashDir, 'audit.log'), 'utf8')).split('\n').filter(Boolean).length
+      const beforeEmit = emitLog.length
+      try {
+        const r = res()
+        await routes.get(`${P}/delete-permanent`)(
+          bodyReq('POST', `${P}/delete-permanent`, { id: root.id }), r,
+        )
+        assert.equal(r.status, 200)
+        assert.equal(r.body.ok, true)
+        assert.equal(r.body.permanent, true)
+        assert.equal(r.body.entry, undefined, '永久删除响应不应返回回收站条目')
+        assert.deepEqual(r.body.cascade.deleted.map((item) => item.id), [child.id])
+        assert.deepEqual(r.body.cascade.skippedRunning, [busy.id])
+        assert.deepEqual(r.body.cascade.failed, [])
+
+        assert.equal(await stat(locate(root).path).then(() => true, () => false), false, '根会话目录应被直接移除')
+        assert.equal(await stat(locate(child).path).then(() => true, () => false), false, '非运行子会话目录应被直接移除')
+        assert.equal(await stat(locate(busy).path).then(() => true, () => false), true, '运行中的子会话应保留')
+        assert.deepEqual(await trashDirs(), beforeTrash, '不得新增任何回收站条目目录')
+
+        const audit = (await readFile(join(trashDir, 'audit.log'), 'utf8'))
+          .split('\n').filter(Boolean).slice(beforeAudit).map((line) => JSON.parse(line))
+        assert.ok(audit.some((line) => line.action === 'delete-permanent' && line.id === root.id && line.entry === undefined))
+        assert.ok(audit.some((line) => line.action === 'delete-permanent' && line.id === child.id && line.cascadeOf === root.id))
+        assert.ok(audit.some((line) => line.action === 'delete-permanent-cascade' && line.root === root.id))
+        const removed = emitLog.slice(beforeEmit)
+          .filter(([event]) => event === 'api-session/removed').map(([, id]) => id)
+        assert.ok(removed.includes(root.id) && removed.includes(child.id), '根与被级联删除的子会话都应广播 removed')
+        assert.ok(archived.has(root.id) && archived.has(child.id), '删除后归档隐藏标记保留到下一次启动 reconcile')
+        assert.ok(!archived.has(busy.id), '被跳过的运行中子会话不应被归档')
+      } finally {
+        running.delete(busy.id)
+        archived.delete(root.id)
+        archived.delete(child.id)
+        archived.delete(busy.id)
+        for (const id of [root.id, child.id, busy.id]) {
+          const index = headers.findIndex((header) => header.id === id)
+          if (index >= 0) headers.splice(index, 1)
+        }
+      }
+    })
+
+    await test('POST /delete-permanent：运行中的根会话仍返回 409，磁盘目录与回收站都保持不变', async () => {
+      const root = await createSession('session-permrun-0000-4000-8000-000000000201', cwdB, 300)
+      running.set(root.id, true)
+      const trashDir = join(home, 'trash', 'sessions')
+      const beforeTrash = (await readdir(trashDir, { withFileTypes: true }))
+        .filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
+      const beforeEmit = emitLog.length
+      try {
+        const r = res()
+        await routes.get(`${P}/delete-permanent`)(
+          bodyReq('POST', `${P}/delete-permanent`, { id: root.id }), r,
+        )
+        assert.equal(r.status, 409)
+        assert.equal(r.body.error.code, 'RUNNING')
+        assert.equal(await stat(locate(root).path).then(() => true, () => false), true, '运行中的根会话目录必须保留')
+        const afterTrash = (await readdir(trashDir, { withFileTypes: true }))
+          .filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
+        assert.deepEqual(afterTrash, beforeTrash)
+        assert.ok(!emitLog.slice(beforeEmit).some(([event, id]) => event === 'api-session/removed' && id === root.id))
+      } finally {
+        running.delete(root.id)
+        archived.delete(root.id)
+        const index = headers.findIndex((header) => header.id === root.id)
+        if (index >= 0) headers.splice(index, 1)
+      }
+    })
+
+    await test('POST /delete-permanent：仅接受 POST，且缺少自定义请求头仍返回 403', async () => {
+      const rGet = res()
+      await routes.get(`${P}/delete-permanent`)(get(`${P}/delete-permanent`), rGet)
+      assert.equal(rGet.status, 405)
+      const rPost = res()
+      await routes.get(`${P}/delete-permanent`)(
+        bodyReq('POST', `${P}/delete-permanent`, { id: 'session-perm0001-0000-4000-8000-000000000101' }, false), rPost,
+      )
+      assert.equal(rPost.status, 403)
+    })
+
     await test('收尾：各次 apply 触发的 boot reconcile 已落定（无残留 ghost）', async () => {
       // apply 尾部的 boot reconcile 是 fire-and-forget。等它把归档集里「既不在清单、
       // 也不在运行/打开中」的 ghost 清完（或超时），再让套件清理临时目录——
