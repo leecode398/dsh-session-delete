@@ -10,7 +10,7 @@
  *     · 回收站 —— 按名称识别被删会话，多选批量还原 / 彻底删除 / 一键清空
  *   settings.section.icon  上面这一行的导航图标（id 相同即匹配；旧版 DSH 未声明
  *     该槽时不渲染，回退宿主默认图标）
- *   sidebar.workspaces.session.menu.item  会话行「…」/右键弹窗新增原位两步删除：
+ *   sidebar.workspaces.session.menu.item  会话行「…」/右键弹窗最底部新增原位两步删除：
  *     首次点击显示“确认删除”，再次点击直接永久删除磁盘记录（不进入回收站）。
  *
  * 数据全部来自本机 Host API（/api/session-delete/*）；删除当前打开的会话后
@@ -89,6 +89,16 @@ window.__ModuleLoader__.load({
       }
       /* 会话行菜单：对齐宿主原生 menuitem 的尺寸、圆角、图标列与危险色。 */
       .sd-menu-delete-wrap { display: flex; flex-direction: column; width: 100%; }
+      /*
+       * 把删除按钮放到最底部：宿主的「归档会话」注册在 Menu 的 footer（afterContent）
+       * 里，而旧菜单插槽只渲染在可滚动内容区。仅在包含本插件的会话菜单中，将内容区
+       * 设为 display: contents，让原生项、footer 与本按钮成为同一列 flex 项，再用
+       * order 排列为：原生项 → 归档会话 → 删除按钮。按钮留在旧插槽里，两步确认的
+       * 原地状态切换、4 秒自动复原与关闭菜单行为保持不变。
+       */
+      [data-context-menu]:has(.sd-menu-delete-wrap) > div[role="presentation"]:has(.sd-menu-delete-wrap) { display: contents; }
+      [data-context-menu]:has(.sd-menu-delete-wrap) > div[role="presentation"]:not(:has(.sd-menu-delete-wrap)) { order: 1; }
+      [data-context-menu]:has(.sd-menu-delete-wrap) .sd-menu-delete-wrap { order: 2; }
       .sd-menu-delete-sep { height: 0.5px; margin: 3px 8px; background: var(--dsw-alias-border-l2); }
       .sd-menu-delete {
         display: flex;
@@ -1563,7 +1573,7 @@ window.__ModuleLoader__.load({
       return h(SectionErrorBoundary, null, h(SettingsPage, { close: props?.close, currentId }))
     }
 
-    /** 三点/右键弹窗用宿主公开的旧版自定义菜单插槽；首次点击保持展开以便原地二次确认。 */
+    /** 三点/右键弹窗用宿主公开的旧版自定义菜单插槽；首次点击保持展开以便原地二次确认，CSS 将其排到 footer 之后的最底部。 */
     function registerSessionMenu(ctx) {
       if (typeof ctx.slots?.inject !== 'function' || typeof ctx.slots?.register !== 'function') return
       ctx.effect(() =>

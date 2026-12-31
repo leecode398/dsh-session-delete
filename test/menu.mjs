@@ -14,9 +14,10 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const source = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
 
 global.window = { __ModuleLoader__: { load() {} } }
+const injectedCss = []
 global.document = {
   createElement: () => ({ textContent: '', id: '', remove() {} }),
-  head: { appendChild() {} },
+  head: { appendChild(el) { injectedCss.push(el.textContent) } },
 }
 
 /** 每次重新执行 client.js，得到独立闭包，避免测试间共享插件状态。 */
@@ -136,6 +137,7 @@ function createHarness(options = {}) {
   const mod = loadModule()
   mod.apply(ctx)
   state.contribution = state.registeredSlots.find((entry) => entry.name === 'sidebar.workspaces.session.menu.item')
+  state.css = injectedCss[injectedCss.length - 1]
   return { state, mod, ctx }
 }
 
@@ -187,6 +189,31 @@ await test('注册原生会话菜单插槽：独立贡献、危险样式图标�
   const oldHost = createHarness({ menuAvailable: false })
   assert.ok(oldHost.state.registeredSlots.some((entry) => entry.name === 'settings.section'), '旧宿主设置页照常注册')
   assert.equal(oldHost.state.contribution, undefined)
+})
+
+await test('菜单排序：删除按钮通过 flex order 排在原生页脚（归档会话）之后的最底部', () => {
+  const { state } = createHarness({ archivedIds: ['session-other'] })
+  const css = state.css.replace(/\s+/g, ' ')
+  const rule = (selector) => {
+    const start = css.indexOf(selector + ' {')
+    assert.ok(start >= 0, `缺少规则: ${selector}`)
+    return css.slice(start, css.indexOf('}', start) + 1)
+  }
+  assert.match(
+    rule('[data-context-menu]:has(.sd-menu-delete-wrap) > div[role="presentation"]:has(.sd-menu-delete-wrap)'),
+    /display:\s*contents/,
+    '内容区必须扁平化，原生项、footer 与删除按钮才能参与同一列排序',
+  )
+  assert.match(
+    rule('[data-context-menu]:has(.sd-menu-delete-wrap) > div[role="presentation"]:not(:has(.sd-menu-delete-wrap))'),
+    /order:\s*1/,
+    '宿主 footer（归档会话）排第二',
+  )
+  assert.match(
+    rule('[data-context-menu]:has(.sd-menu-delete-wrap) .sd-menu-delete-wrap'),
+    /order:\s*2/,
+    '删除按钮排在最底部',
+  )
 })
 
 await test('第一次点击：按钮原地变成「确认删除」，菜单不关闭、请求不发送；第二次才调用永久删除接口', async () => {
